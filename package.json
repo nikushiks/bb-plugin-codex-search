@@ -1,0 +1,53 @@
+{
+  "name": "bb-plugin-codex-search",
+  "version": "0.2.0",
+  "type": "module",
+  "keywords": [
+    "bb-plugin",
+    "search",
+    "threads",
+    "codex",
+    "opencode",
+    "deepseek",
+    "navigation"
+  ],
+  "engines": {
+    "bb": ">=0.51",
+    "bbPluginSdk": ">=0.6.216"
+  },
+  "bb": {
+    "name": "Codex Search",
+    "description": "Find threads by meaning: an AI section in thread search, powered by Codex or OpenCode Go.",
+    "branding": {
+      "icon": "Sparkles"
+    },
+    "server": "./server.ts",
+    "app": "./app.tsx",
+    "skills": [
+      "./skills/codex-search"
+    ]
+  },
+  "bbMarketplace": {
+    "category": "thread-management",
+    "secondaryCategories": [
+      "utilities"
+    ]
+  },
+  "dependencies": {
+    "zod": "^4.6.5"
+  },
+  "devDependencies": {
+    "@get-bb/plugin-sdk": "0.6.216",
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "typescript": "^5.7.0",
+    "@types/better-sqlite3": "^7.6.12"
+  },
+  "description": "Finds bb threads by meaning: an AI section inside thread search, powered by Codex or OpenCode Go.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/nikushiks/bb-plugin-codex-search.git"
+  }
+}
