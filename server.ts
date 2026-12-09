@@ -449,12 +449,15 @@ export default async function plugin(bb: BbPluginApi) {
   const resultCache = new Map<string, { ids: string[]; at: number }>();
   let inFlight: AbortController | null = null;
 
+  /** The model picks which threads match; they are shown freshest first. */
   function hydrate(cat: Catalog, ids: string[]): Hit[] {
     const byId = new Map(cat.rows.map((r) => [r.id, r]));
-    return ids.flatMap((id) => {
-      const r = byId.get(id);
-      return r ? [{ id: r.id, title: r.title, project: r.project, archived: r.archived, updatedAt: r.updatedAt }] : [];
-    });
+    return ids
+      .flatMap((id) => {
+        const r = byId.get(id);
+        return r ? [{ id: r.id, title: r.title, project: r.project, archived: r.archived, updatedAt: r.updatedAt }] : [];
+      })
+      .sort((a, b) => b.updatedAt - a.updatedAt);
   }
 
   async function search(rawQuery: string): Promise<SearchOutput> {

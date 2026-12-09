@@ -2,7 +2,7 @@ Find a thread when you remember what it was about but not what it was called.
 
 ## What you get
 
-- An AI section above bb's own results in thread search (⌘K, then Threads). Type a vague description, a half-remembered topic, mixed languages, or words typed in the wrong keyboard layout. After a short pause it lists the threads that fit, best first.
+- An AI section above bb's own results in thread search (⌘K, then Threads). Type a vague description, a half-remembered topic, mixed languages, or words typed in the wrong keyboard layout. After a short pause it lists the threads that fit, freshest first.
 - Click a result to open it, ⌘-click to open it in a split, or press ⌥1–⌥9.
 - `bb codex-search search <query>` does the same from a terminal, and a bundled skill tells agents when to use it.
 
