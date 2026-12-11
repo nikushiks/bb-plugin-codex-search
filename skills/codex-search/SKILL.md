@@ -5,13 +5,14 @@ description: Find a past bb thread by meaning with `bb codex-search search <quer
 
 # Codex Search
 
-`bb codex-search search <query> [--json]` asks a fast model (Codex or OpenCode
+`bb codex-search search <query> [--quick] [--json]` asks a fast model (Codex or OpenCode
 Go, whichever the plugin settings pick) which threads match the query. It
 reads every thread's title, the first words of its first prompt, project and
 start date, plus snippets of the messages where bb's word search finds the
 query's words, so it finds a thread from a vague description even when the
 title names something else. Results are best match first, at most 6, each
-with its thread id.
+with its thread id. `--quick` skips the model and returns the word matches in
+about a tenth of a second.
 
 Use it before `bb thread search` when the words in the query may not be in
 the title. Open a result with `bb thread open <id>`, or reference it as

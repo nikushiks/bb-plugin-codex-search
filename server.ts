@@ -37,10 +37,15 @@ const searchOutputSchema = z.object({
   cached: z.boolean(),
   source: z.string(),
   error: z.string().nullable(),
+  timings: z.record(z.string(), z.union([z.number(), z.string()])).optional(),
 });
 export type SearchOutput = z.infer<typeof searchOutputSchema>;
 
 export const rpcContract = defineRpcContract({
+  quick: {
+    input: z.object({ query: z.string().max(300) }),
+    output: searchOutputSchema,
+  },
   search: {
     input: z.object({ query: z.string().max(300) }),
     output: searchOutputSchema,
@@ -76,9 +81,13 @@ const secretSchema = z
 interface CatalogRow {
   id: string;
   title: string;
+  /** The first words of the first prompt, "" when the title already starts with them. */
+  firstPrompt: string;
   project: string | null;
   archived: boolean;
   updatedAt: number;
+  /** Lowercase words of the title and the first prompt, for the instant word match. */
+  words: string[];
 }
 
 interface Catalog {
@@ -96,10 +105,28 @@ const INSTRUCTIONS = [
   "Reply with only the thread numbers, best first, comma-separated, or the word none when no thread fits.",
 ].join("\n");
 
+const CANDIDATE_INSTRUCTIONS = [
+  "You are the search box of an agent IDE. Find the user's chat threads.",
+  "The message has what the user typed, then the candidate threads a word search found in titles and message text, one per line: n|title|first words of the first prompt|project|last active|archived|query words found|snippet.",
+  "The query may be vague, partial, misspelled, glued together, mixed Russian and English, or typed in the wrong keyboard layout (the same keys in the other layout are given too). Titles are short and often name a different part of the work than the one the user remembers, so read the snippets.",
+  "A thread where several query words meet, or whose snippet is about the query's topic, fits even when its title says nothing. A single common word in a snippet about something else is a chance hit.",
+  "Return the candidates that fit the query's main topic, best first; never pad the list. When several fit equally, prefer the more recently active one.",
+  "Reply with only the candidate numbers, best first, comma-separated, or the word none when no candidate fits.",
+].join("\n");
+
 const SEARCH_LIMIT_PER_GROUP = 50;
+const RANKING_TTL_MS = 60_000;
+const TEXT_SEARCH_TIMEOUT_MS = 5_000;
+const WORD_CACHE_MAX = 500;
+/** A query word found in a thread's title or first prompt weighs this many times more. */
+const TITLE_BOOST = 3;
+/** Instant results keep threads scoring at least this share of the best one. */
+const INSTANT_MIN_SHARE = 0.5;
+/** The model ranks only the candidates when the best one holds this share of the query's word weight. */
+const FAST_PASS_COVERAGE = 0.6;
 const MAX_WORDS = 8;
 const MAX_PIECES = 12;
-const MAX_CANDIDATES = 25;
+const MAX_CANDIDATES = 30;
 const SNIPPET_CHARS = 160;
 
 const STOP_WORDS = new Set([
@@ -117,12 +144,11 @@ export function stem(word: string): string {
   return word;
 }
 
-/** The query's words worth a text search: letters or digits, 3+ long, no stop words, stemmed, unique. */
+/** The query's words worth a text search: letters or digits, 3+ long, no stop words, unique. */
 export function queryWords(text: string): string[] {
   const out: string[] = [];
-  for (const raw of text.toLowerCase().split(/[^\p{L}\p{N}]+/u)) {
-    if (raw.length < 3 || STOP_WORDS.has(raw)) continue;
-    const word = stem(raw);
+  for (const word of text.toLowerCase().split(/[^\p{L}\p{N}]+/u)) {
+    if (word.length < 3 || STOP_WORDS.has(word)) continue;
     if (!out.includes(word)) out.push(word);
   }
   return out;
@@ -305,8 +331,9 @@ export default async function plugin(bb: BbPluginApi) {
       const firstPrompt = clean(t.titleFallback, 60);
       const shownTitle = title || firstPrompt || "Untitled";
       const project = projectNames.get(t.projectId) || null;
-      rows.push({ id: t.id, title: shownTitle, project, archived: t.archivedAt != null, updatedAt: t.updatedAt });
       const snippet = firstPrompt && !shownTitle.includes(firstPrompt.slice(0, 20)) ? firstPrompt : "";
+      const words = [...new Set(`${t.title ?? ""} ${t.titleFallback ?? ""}`.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean))];
+      rows.push({ id: t.id, title: shownTitle, firstPrompt: snippet, project, archived: t.archivedAt != null, updatedAt: t.updatedAt, words });
       // The start date, not the last activity: it never changes, so the
       // catalog prefix stays byte-stable and the provider's cache keeps hitting.
       lines.push(
@@ -379,107 +406,209 @@ export default async function plugin(bb: BbPluginApi) {
     return { accessToken: secret.accessToken, chatgptId };
   }
 
-  // ---- model call -------------------------------------------------------
-
-  // ---- word search of the message text (bb's own index) ----------------
+  // ---- word search: bb's index of message text plus the catalog ---------
 
   type SearchResponse = Awaited<ReturnType<typeof bb.sdk.threads.search>>;
   interface WordHits {
     total: number;
-    threads: Map<string, string>; // thread id -> first matched snippet
+    snippets: Map<string, string>; // thread id -> matched message snippet, "" when only the title matched
+    inTitle: Set<string>;
   }
-  interface TextEvidence {
+  interface Candidate {
+    id: string;
+    score: number;
+    words: string[];
+    snippets: string[];
+  }
+  interface Ranking {
+    candidates: Candidate[];
+    /** Share of the query's word weight that the best candidate holds, 0..1. */
+    coverage: number;
     summary: string;
-    lines: string[];
   }
 
-  async function wordHits(word: string, signal: AbortSignal): Promise<WordHits> {
-    let res: SearchResponse;
+  async function wordHits(cat: Catalog, word: string, signal: AbortSignal): Promise<WordHits> {
+    const snippets = new Map<string, string>();
+    const inTitle = new Set<string>();
+    let total = 0;
     try {
-      res = await bb.sdk.threads.search({ query: word, limitPerGroup: String(SEARCH_LIMIT_PER_GROUP), signal });
+      const res: SearchResponse = await bb.sdk.threads.search({ query: word, limitPerGroup: String(SEARCH_LIMIT_PER_GROUP), signal });
+      total = res.active.total + res.archived.total;
+      for (const r of [...res.active.results, ...res.archived.results]) {
+        const body = r.matches.find((m) => m.sourceKind !== "title" && m.sourceKind !== "title_fallback");
+        snippets.set(r.thread.id, body ? clean(body.text, SNIPPET_CHARS) : "");
+        if (r.matches.some((m) => m.sourceKind === "title" || m.sourceKind === "title_fallback")) inTitle.add(r.thread.id);
+      }
     } catch (err) {
       if (signal.aborted) throw err;
       bb.log.warn(`text search for "${word}" failed: ${String(err)}`);
-      return { total: 0, threads: new Map() };
     }
-    const threads = new Map<string, string>();
-    for (const group of [res.active, res.archived]) {
-      for (const r of group.results) {
-        const text = r.matches.find((m) => m.sourceKind !== "title" && m.sourceKind !== "title_fallback")?.text ?? r.matches[0]?.text ?? "";
-        threads.set(r.thread.id, clean(text, SNIPPET_CHARS));
-      }
+    // bb returns at most 50 threads per group; the catalog adds every title hit.
+    for (const r of cat.rows) {
+      if (!r.words.some((w) => w.startsWith(word))) continue;
+      inTitle.add(r.id);
+      if (!snippets.has(r.id)) snippets.set(r.id, "");
     }
-    return { total: res.active.total + res.archived.total, threads };
+    return { total: Math.max(total, snippets.size), snippets, inTitle };
   }
 
-  /** Searches the message text for the query's words, their stems and, for glued words, their pieces. */
-  async function textEvidence(cat: Catalog, query: string, signal: AbortSignal): Promise<TextEvidence | null> {
-    const own = queryWords(query).slice(0, MAX_WORDS);
-    const swapped = otherLayout(query);
-    const words = [...own];
-    for (const w of swapped ? queryWords(swapped) : []) if (!words.includes(w) && words.length < MAX_WORDS + 4) words.push(w);
-    if (words.length === 0) return null;
-
-    const hits = new Map<string, WordHits>();
-    await Promise.all(words.map(async (w) => hits.set(w, await wordHits(w, signal))));
-
-    // A long word of the query found nowhere, or only in a thread or two (such
-    // as the one where the user asked about it), may be two words glued
-    // together: keep a split only when both pieces are found.
-    const glued = own.filter((w) => w.length >= 8 && hits.get(w)!.total <= 2);
-    const pieceSplits = glued.map((w) => ({ word: w, splits: splits(w) }));
-    const pieces = [...new Set(pieceSplits.flatMap((g) => g.splits.flat()))].filter((p) => !hits.has(p)).slice(0, MAX_PIECES);
-    await Promise.all(pieces.map(async (p) => hits.set(p, await wordHits(p, signal))));
-    const gluedReadings: string[] = [];
-    const terms = words.filter((w) => hits.get(w)!.total > 0);
-    for (const g of pieceSplits) {
-      const good = g.splits.filter(([a, b]) => (hits.get(a)?.total ?? 0) > 0 && (hits.get(b)?.total ?? 0) > 0);
-      for (const [a, b] of good) {
-        gluedReadings.push(`${g.word} = ${a} + ${b}`);
-        for (const p of [a, b]) if (!terms.includes(p)) terms.push(p);
-      }
-    }
-
-    // Rarer words weigh more; a thread scores the sum of the words it holds.
-    const weight = new Map(terms.map((t) => [t, Math.log(1 + cat.rows.length / (1 + hits.get(t)!.total))]));
-    const scored = new Map<string, { score: number; words: string[] }>();
-    for (const t of terms) {
-      for (const id of hits.get(t)!.threads.keys()) {
-        const s = scored.get(id) ?? { score: 0, words: [] };
-        s.score += weight.get(t)!;
-        s.words.push(t);
-        scored.set(id, s);
-      }
-    }
-    const indexOf = new Map(cat.rows.map((r, i) => [r.id, i]));
-    const ranked = [...scored.entries()]
-      .filter(([id]) => indexOf.has(id))
-      .sort(([a, x], [b, y]) => y.score - x.score || cat.rows[indexOf.get(b)!]!.updatedAt - cat.rows[indexOf.get(a)!]!.updatedAt)
-      .slice(0, MAX_CANDIDATES);
-
-    const lines = ranked.map(([id, s]) => {
-      const row = cat.rows[indexOf.get(id)!]!;
-      // Snippets of the two rarest words the thread holds.
-      const best = [...s.words].sort((a, b) => weight.get(b)! - weight.get(a)!).slice(0, 2);
-      const snippets = [...new Set(best.map((w) => hits.get(w)!.threads.get(id) ?? "").filter(Boolean))];
-      return [indexOf.get(id)! + 1, s.words.join(", "), day(row.updatedAt), snippets.join(" / ")].join("|");
+  // Each word's hits for a minute: while the user types, only the word being
+  // typed is searched again.
+  const wordCache = new Map<string, { at: number; promise: Promise<WordHits> }>();
+  function cachedWordHits(cat: Catalog, word: string): Promise<WordHits> {
+    const hit = wordCache.get(word);
+    if (hit && Date.now() - hit.at < RANKING_TTL_MS) return hit.promise;
+    const promise = wordHits(cat, word, AbortSignal.timeout(TEXT_SEARCH_TIMEOUT_MS));
+    wordCache.set(word, { at: Date.now(), promise });
+    promise.catch(() => {
+      if (wordCache.get(word)?.promise === promise) wordCache.delete(word);
     });
-    const counts = [...words, ...pieces.filter((p) => terms.includes(p))].map((w) => {
+    if (wordCache.size > WORD_CACHE_MAX) wordCache.delete(wordCache.keys().next().value!);
+    return promise;
+  }
+
+  /** Ranks threads by the query's words they hold: whole or by stem, glued words split in two, the other keyboard layout. */
+  async function rank(cat: Catalog, query: string): Promise<Ranking> {
+    const own = queryWords(query).slice(0, MAX_WORDS);
+    if (own.length === 0) return { candidates: [], coverage: 0, summary: "" };
+    const hits = new Map<string, WordHits>();
+    const search = (w: string) => cachedWordHits(cat, w).then((h) => void hits.set(w, h));
+    // The whole word and its stem: the stem finds other endings, the whole
+    // word is rarer and so weighs more.
+    const withStems = (ws: string[]) => [...new Set(ws.flatMap((w) => [w, stem(w)]))].filter((w) => !hits.has(w));
+    await Promise.all(withStems(own).map(search));
+
+    // Only when a word is found nowhere, or only in a thread or two (such as
+    // the one where the user asked about it), try the other keyboard layout
+    // and, for a long word, two words glued together (a split counts only
+    // when both pieces are found).
+    const weak = (w: string) => hits.get(w)!.total <= 2 && hits.get(stem(w))!.total <= 2;
+    const swapped = own.some(weak) ? otherLayout(query) : null;
+    const swappedOnly = (swapped ? queryWords(swapped) : []).filter((w) => !own.includes(w)).slice(0, MAX_WORDS);
+    const glued = own.filter((w) => w.length >= 8 && weak(w));
+    const gluedSplits = glued.map((word) => ({ word, splits: splits(word) }));
+    const pieces = [...new Set(gluedSplits.flatMap((g) => g.splits.flat()))].filter((p) => !hits.has(p)).slice(0, MAX_PIECES);
+    await Promise.all([...withStems(swappedOnly), ...pieces].map(search));
+    const words = [...own, ...swappedOnly];
+    const stems = [...new Set(words.map(stem))].filter((st) => !words.includes(st));
+    const terms = [...new Set([...words, ...stems])].filter((w) => hits.get(w)!.total > 0);
+    const readings = new Map<string, [string, string][]>();
+    for (const g of gluedSplits) {
+      const good = g.splits.filter(([a, b]) => (hits.get(a)?.total ?? 0) > 0 && (hits.get(b)?.total ?? 0) > 0);
+      if (good.length) readings.set(g.word, good);
+      for (const p of good.flat()) if (!terms.includes(p)) terms.push(p);
+    }
+
+    // Rarer words weigh more, and a word in the title weighs TITLE_BOOST
+    // times as much. Each query word counts once: as itself, or as the two
+    // pieces of a glued word, whichever the thread holds and weighs more.
+    const weightOf = (w: string) => Math.log(1 + cat.rows.length / (1 + (hits.get(w)?.total ?? 0)));
+    terms.sort((a, b) => weightOf(b) - weightOf(a));
+    const holds = (id: string, t: string) => hits.get(t)?.snippets.has(id) ?? false;
+    const boost = (id: string, t: string) => (hits.get(t)?.inTitle.has(id) ? TITLE_BOOST : 1);
+    const alternatives = (w: string): string[][] => [[w], ...(stem(w) !== w ? [[stem(w)]] : []), ...(readings.get(w) ?? [])];
+    const sum = (xs: number[]) => xs.reduce((s, x) => s + x, 0);
+    const slotMax = (w: string) => Math.max(...alternatives(w).map((alt) => sum(alt.map(weightOf))));
+    const slotScore = (id: string, w: string, boosted: boolean) =>
+      Math.max(
+        0,
+        ...alternatives(w)
+          .filter((alt) => alt.every((t) => holds(id, t)))
+          .map((alt) => sum(alt.map((t) => weightOf(t) * (boosted ? boost(id, t) : 1)))),
+      );
+    // The query was typed either in the right layout or in the other one.
+    const sets = [own, swappedOnly].filter((set) => set.length > 0);
+    const setMax = sets.map((set) => sum(set.map(slotMax)));
+
+    const rowOf = new Map(cat.rows.map((r, i) => [r.id, i]));
+    const ids = new Set(terms.flatMap((t) => [...hits.get(t)!.snippets.keys()]).filter((id) => rowOf.has(id)));
+    const scored: (Candidate & { coverage: number })[] = [];
+    for (const id of ids) {
+      const score = Math.max(...sets.map((set) => sum(set.map((w) => slotScore(id, w, true)))));
+      if (score <= 0) continue;
+      const coverage = Math.max(...sets.map((set, i) => (setMax[i]! > 0 ? sum(set.map((w) => slotScore(id, w, false))) / setMax[i]! : 0)));
+      const held = terms.filter((t) => holds(id, t));
+      const snippets = [...new Set(held.map((t) => hits.get(t)!.snippets.get(id) ?? "").filter(Boolean))].slice(0, 2);
+      scored.push({ id, score, words: held, snippets, coverage });
+    }
+    const updated = (id: string) => cat.rows[rowOf.get(id)!]!.updatedAt;
+    const top = scored.sort((a, b) => b.score - a.score || updated(b.id) - updated(a.id)).slice(0, MAX_CANDIDATES);
+    const candidates: Candidate[] = top.map(({ coverage: _, ...c }) => c);
+    // How much of the query (by word weight) one thread holds. Low coverage
+    // means the query names its topic in other words than the threads use.
+    const coverage = Math.max(0, ...top.map((c) => c.coverage));
+
+    const counts = [...words, ...stems, ...pieces.filter((p) => terms.includes(p))].map((w) => {
       const total = hits.get(w)!.total;
       return `${w}: ${total === 0 ? "not found" : `${total}${total >= 100 ? "+" : ""} threads`}`;
     });
-    const summary = [counts.join("; "), ...(gluedReadings.length ? [`Glued words read as: ${gluedReadings.join("; ")}`] : [])].join("\n");
-    return { summary, lines };
+    const readingText = [...readings].flatMap(([w, rs]) => rs.map(([a, b]) => `${w} = ${a} + ${b}`));
+    const summary = [counts.join("; "), ...(readingText.length ? [`Glued words read as: ${readingText.join("; ")}`] : [])].join("\n");
+    return { candidates, coverage, summary };
   }
 
-  function queryMessage(query: string, evidence: TextEvidence | null): string {
+  // One ranking per query for a minute, shared by the instant and the model pass.
+  const rankings = new Map<string, { at: number; promise: Promise<Ranking> }>();
+  function ranking(cat: Catalog, query: string, key: string): Promise<Ranking> {
+    const hit = rankings.get(key);
+    if (hit && Date.now() - hit.at < RANKING_TTL_MS) return hit.promise;
+    const promise = rank(cat, query);
+    rankings.set(key, { at: Date.now(), promise });
+    promise.catch(() => {
+      if (rankings.get(key)?.promise === promise) rankings.delete(key);
+    });
+    if (rankings.size > RESULT_CACHE_MAX) rankings.delete(rankings.keys().next().value!);
+    return promise;
+  }
+
+  /** The instant answer: the best word matches, those within half the top score. */
+  function instantIds(r: Ranking): string[] {
+    const top = r.candidates[0]?.score ?? 0;
+    return r.candidates
+      .filter((c) => c.score >= top * INSTANT_MIN_SHARE)
+      .slice(0, maxResults)
+      .map((c) => c.id);
+  }
+
+  // ---- model call -------------------------------------------------------
+
+  function layoutLines(query: string): string[] {
     const swapped = otherLayout(query);
-    const parts = [`Query: ${query}`, ...(swapped ? [`Same keys in the other keyboard layout: ${swapped}`] : [])];
-    if (evidence) {
-      parts.push("", "Word search of the message text (bb matches the beginning of words):", evidence.summary);
+    return [`Query: ${query}`, ...(swapped ? [`Same keys in the other keyboard layout: ${swapped}`] : [])];
+  }
+
+  /** Fast pass: the model ranks only the word-search candidates. */
+  function candidatesMessage(query: string, r: Ranking, rows: CatalogRow[]): string {
+    const lines = rows.map((row, i) => {
+      const c = r.candidates.find((x) => x.id === row.id)!;
+      return [i + 1, row.title, row.firstPrompt, row.project ?? "", day(row.updatedAt), row.archived ? "archived" : "", c.words.join(", "), c.snippets.join(" / ")].join("|");
+    });
+    return [
+      ...layoutLines(query),
+      "",
+      "Word search (bb matches the beginning of words):",
+      r.summary,
+      "",
+      "Candidates (n|title|first words of the first prompt|project|last active|archived|query words found|snippet):",
+      ...lines,
+      "",
+      `At most ${maxResults} numbers, or none.`,
+    ].join("\n");
+  }
+
+  /** Slow pass, when the words barely match: the whole catalog plus the word-search evidence. */
+  function catalogQueryMessage(cat: Catalog, query: string, r: Ranking): string {
+    const rowOf = new Map(cat.rows.map((row, i) => [row.id, i]));
+    const lines = r.candidates.flatMap((c) => {
+      const i = rowOf.get(c.id);
+      return i === undefined ? [] : [[i + 1, c.words.join(", "), day(cat.rows[i]!.updatedAt), c.snippets.join(" / ")].join("|")];
+    });
+    const parts = layoutLines(query);
+    if (r.summary) {
+      parts.push("", "Word search of the message text (bb matches the beginning of words):", r.summary);
       parts.push(
-        ...(evidence.lines.length
-          ? ["Threads holding those words, most and rarest words first (n|words found|last active|snippet):", ...evidence.lines]
+        ...(lines.length
+          ? ["Threads holding those words, most and rarest words first (n|words found|last active|snippet):", ...lines]
           : ["No thread holds any of these words."]),
       );
     }
@@ -487,8 +616,8 @@ export default async function plugin(bb: BbPluginApi) {
     return parts.join("\n");
   }
 
-  function parseNumbers(out: string, cat: Catalog): number[] {
-    return [...new Set((out.match(/\d+/g) ?? []).map(Number))].filter((n) => n >= 1 && n <= cat.rows.length);
+  function parseNumbers(out: string, max: number): number[] {
+    return [...new Set((out.match(/\d+/g) ?? []).map(Number))].filter((n) => n >= 1 && n <= max);
   }
 
   async function opencodeKey(): Promise<string> {
@@ -507,7 +636,7 @@ export default async function plugin(bb: BbPluginApi) {
     throw new Error("No OpenCode API key: add one in the plugin settings");
   }
 
-  async function askOpencode(cat: Catalog, prompt: string, signal: AbortSignal): Promise<number[]> {
+  async function askOpencode(instructions: string, messages: string[], signal: AbortSignal): Promise<string> {
     const res = await fetch(OPENCODE_GO_CHAT_URL, {
       method: "POST",
       signal: AbortSignal.any([signal, AbortSignal.timeout(MODEL_TIMEOUT_MS)]),
@@ -520,12 +649,8 @@ export default async function plugin(bb: BbPluginApi) {
       },
       body: JSON.stringify({
         model: opencodeModel,
-        messages: [
-          { role: "system", content: INSTRUCTIONS },
-          { role: "user", content: cat.text },
-          { role: "user", content: prompt },
-        ],
-        max_tokens: 120,
+        messages: [{ role: "system", content: instructions }, ...messages.map((content) => ({ role: "user", content }))],
+        max_tokens: 60,
         stream: false,
         ...(opencodeModel.startsWith("deepseek") ? { thinking: { type: "disabled" } } : {}),
       }),
@@ -535,10 +660,10 @@ export default async function plugin(bb: BbPluginApi) {
       throw new HttpError(res.status, `OpenCode Go ${res.status}: ${body}`);
     }
     const data = (await res.json()) as { choices?: { message?: { content?: string | null } }[] };
-    return parseNumbers(data.choices?.[0]?.message?.content ?? "", cat);
+    return data.choices?.[0]?.message?.content ?? "";
   }
 
-  async function askCodex(cat: Catalog, prompt: string, signal: AbortSignal): Promise<number[]> {
+  async function askCodex(instructions: string, messages: string[], signal: AbortSignal): Promise<string> {
     const accounts = await codexAccounts();
     if (accounts.length === 0) throw new Error("No enabled Codex account in the Account Pooler");
     let lastErr: unknown = null;
@@ -563,18 +688,15 @@ export default async function plugin(bb: BbPluginApi) {
         },
         body: JSON.stringify({
           model: codexModel,
-          instructions: INSTRUCTIONS,
-          input: [
-            { role: "user", content: [{ type: "input_text", text: cat.text }] },
-            { role: "user", content: [{ type: "input_text", text: prompt }] },
-          ],
+          instructions,
+          input: messages.map((text) => ({ role: "user", content: [{ type: "input_text", text }] })),
           reasoning: { effort: codexEffort },
           stream: true,
           store: false,
           prompt_cache_key: "bb-codex-search-catalog",
         }),
       });
-      if (res.ok) return parseNumbers(await readOutputText(res), cat);
+      if (res.ok) return readOutputText(res);
       const body = (await res.text().catch(() => "")).slice(0, 300);
       lastErr = new HttpError(res.status, `Codex ${res.status}: ${body}`);
       // Quota or auth trouble on this account: try the next one.
@@ -583,12 +705,15 @@ export default async function plugin(bb: BbPluginApi) {
     throw lastErr ?? new Error("Codex request failed");
   }
 
-  // ---- search with newest-wins and a small result cache ----------------
+  const askModel = (instructions: string, messages: string[], signal: AbortSignal) =>
+    provider === "codex" ? askCodex(instructions, messages, signal) : askOpencode(instructions, messages, signal);
+
+  // ---- search: an instant word pass, then the model ---------------------
 
   const resultCache = new Map<string, { ids: string[]; at: number }>();
   let inFlight: AbortController | null = null;
 
-  /** The model picks which threads match and ranks them; its order is kept. */
+  /** Hits in the given order. */
   function hydrate(cat: Catalog, ids: string[]): Hit[] {
     const byId = new Map(cat.rows.map((r) => [r.id, r]));
     return ids.flatMap((id) => {
@@ -597,31 +722,65 @@ export default async function plugin(bb: BbPluginApi) {
     });
   }
 
+  function cachedIds(key: string): string[] | null {
+    const hit = resultCache.get(key);
+    return hit && Date.now() - hit.at < RESULT_CACHE_TTL_MS ? hit.ids : null;
+  }
+
+  const empty = (query: string): SearchOutput => ({ query, hits: [], ms: 0, cached: false, source: providerLabel, error: null });
+
+  /** Word matches only, no model: answers in about a tenth of a second. */
+  async function quick(rawQuery: string): Promise<SearchOutput> {
+    const started = Date.now();
+    const query = rawQuery.trim();
+    const key = normalizeQuery(query);
+    if (key.length < 2) return empty(query);
+    const cat = await getCatalog();
+    const done = cachedIds(key);
+    if (done) return { query, hits: hydrate(cat, done), ms: Date.now() - started, cached: true, source: providerLabel, error: null };
+    try {
+      const r = await ranking(cat, query, key);
+      return { query, hits: hydrate(cat, instantIds(r)), ms: Date.now() - started, cached: false, source: providerLabel, error: null };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return { query, hits: [], ms: Date.now() - started, cached: false, source: providerLabel, error: message.slice(0, 200) };
+    }
+  }
+
+  /** The model's pick: from the word candidates when they cover the query, from the whole catalog when not. */
   async function search(rawQuery: string): Promise<SearchOutput> {
     const started = Date.now();
     const query = rawQuery.trim();
     const key = normalizeQuery(query);
-    if (key.length < 2) return { query, hits: [], ms: 0, cached: false, source: providerLabel, error: null };
+    if (key.length < 2) return empty(query);
 
     const cat = await getCatalog();
-    const hit = resultCache.get(key);
-    if (hit && Date.now() - hit.at < RESULT_CACHE_TTL_MS) {
-      return { query, hits: hydrate(cat, hit.ids), ms: Date.now() - started, cached: true, source: providerLabel, error: null };
-    }
+    const done = cachedIds(key);
+    if (done) return { query, hits: hydrate(cat, done), ms: Date.now() - started, cached: true, source: providerLabel, error: null };
 
     inFlight?.abort();
     const controller = new AbortController();
     inFlight = controller;
     try {
-      const prompt = queryMessage(query, await textEvidence(cat, query, controller.signal));
-      const numbers =
-        provider === "codex"
-          ? await askCodex(cat, prompt, controller.signal)
-          : await askOpencode(cat, prompt, controller.signal);
-      const ids = numbers.slice(0, maxResults).map((n) => cat.rows[n - 1]!.id);
+      const t0 = Date.now();
+      const r = await ranking(cat, query, key);
+      const t1 = Date.now();
+      const byId = new Map(cat.rows.map((row) => [row.id, row]));
+      const rows = r.candidates.flatMap((c) => byId.get(c.id) ?? []);
+      const fast = rows.length > 0 && r.coverage >= FAST_PASS_COVERAGE;
+      let ids: string[];
+      if (fast) {
+        const out = await askModel(CANDIDATE_INSTRUCTIONS, [candidatesMessage(query, r, rows)], controller.signal);
+        ids = parseNumbers(out, rows.length).map((n) => rows[n - 1]!.id);
+      } else {
+        const out = await askModel(INSTRUCTIONS, [cat.text, catalogQueryMessage(cat, query, r)], controller.signal);
+        ids = parseNumbers(out, cat.rows.length).map((n) => cat.rows[n - 1]!.id);
+      }
+      ids = ids.slice(0, maxResults);
+      const timings = { text: t1 - t0, model: Date.now() - t1, candidates: rows.length, coverage: Math.round(r.coverage * 100) / 100, pass: fast ? "candidates" : "catalog" };
       resultCache.set(key, { ids, at: Date.now() });
       if (resultCache.size > RESULT_CACHE_MAX) resultCache.delete(resultCache.keys().next().value!);
-      return { query, hits: hydrate(cat, ids), ms: Date.now() - started, cached: false, source: providerLabel, error: null };
+      return { query, hits: hydrate(cat, ids), ms: Date.now() - started, cached: false, source: providerLabel, error: null, timings };
     } catch (err) {
       if (controller.signal.aborted) return { query, hits: [], ms: Date.now() - started, cached: false, source: providerLabel, error: "superseded" };
       bb.log.warn(`${providerLabel} search failed: ${String(err)}`);
@@ -633,6 +792,7 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   bb.rpc.register(rpcContract, {
+    quick: ({ query }) => quick(query),
     search: ({ query }) => search(query),
     warm: async () => ({ threads: (await getCatalog()).rows.length, source: providerLabel }),
   });
@@ -640,24 +800,29 @@ export default async function plugin(bb: BbPluginApi) {
   bb.cli.register({
     name: "codex-search",
     summary: "Find threads by meaning with a fast Codex or OpenCode Go model",
-    commands: [{ name: "search", summary: "Search threads by meaning", usage: "bb codex-search search <query> [--json]" }],
+    commands: [{ name: "search", summary: "Search threads by meaning", usage: "bb codex-search search <query> [--quick] [--json]" }],
     async run(argv) {
       const json = argv.includes("--json");
-      const words = argv.filter((a) => a !== "--json");
+      const instant = argv.includes("--quick");
+      const words = argv.filter((a) => a !== "--json" && a !== "--quick");
       if (words[0] === "search") words.shift();
       const query = words.join(" ").trim();
       if (query === "" || query === "--help" || query === "help") {
-        return { exitCode: query === "" ? 1 : 0, stdout: "Usage: bb codex-search search <query> [--json]" };
+        return { exitCode: query === "" ? 1 : 0, stdout: "Usage: bb codex-search search <query> [--quick] [--json]" };
       }
-      const result = await search(query);
+      const result = instant ? await quick(query) : await search(query);
       if (json) return { exitCode: result.error ? 1 : 0, stdout: JSON.stringify(result) };
       if (result.error) return { exitCode: 1, stderr: result.error };
       const lines = result.hits.map(
         (h, i) => `${i + 1}. ${h.title}  [${h.id}${h.project ? ` · ${h.project}` : ""}${h.archived ? " · archived" : ""} · ${day(h.updatedAt)}]`,
       );
+      const how = instant ? "word match" : result.timings ? `${result.timings.pass} pass` : "";
       return {
         exitCode: 0,
-        stdout: [...(lines.length ? lines : ["No matching threads."]), `(${result.source}, ${result.ms} ms${result.cached ? ", cached" : ""})`].join("\n"),
+        stdout: [
+          ...(lines.length ? lines : ["No matching threads."]),
+          `(${instant ? "instant" : result.source}, ${result.ms} ms${result.cached ? ", cached" : ""}${how ? `, ${how}` : ""})`,
+        ].join("\n"),
       };
     },
   });

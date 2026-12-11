@@ -12,6 +12,8 @@ import type { Hit, rpcContract } from "./server";
 const cn = (...classes: (string | false | null | undefined)[]) => classes.filter(Boolean).join(" ");
 
 const INPUT_SELECTOR = 'input[role="combobox"][aria-label="Search threads"]';
+// The instant word pass runs almost on every keystroke; the model waits for a pause.
+const QUICK_DEBOUNCE_MS = 60;
 const DEBOUNCE_MS = 300;
 const MIN_CHARS = 2;
 
@@ -154,6 +156,7 @@ function ago(ms: number): string {
 type Status =
   | { kind: "idle" }
   | { kind: "loading" }
+  | { kind: "refining" }
   | { kind: "done"; ms: number; cached: boolean }
   | { kind: "error"; message: string };
 
@@ -178,13 +181,33 @@ function CodexSection({ input, query }: { input: HTMLInputElement; query: string
       return;
     }
     setStatus({ kind: "loading" });
+    // Word matches show at once; the model's pick replaces them when it lands.
+    let final = false;
+    const quickTimer = window.setTimeout(() => {
+      rpc.call("quick", { query: q }).then(
+        (res) => {
+          if (latest.current !== q || final || res.error) return;
+          setSource(res.source);
+          setHits(res.hits);
+          if (res.cached) {
+            final = true;
+            setStatus({ kind: "done", ms: res.ms, cached: true });
+          } else {
+            setStatus({ kind: "refining" });
+          }
+        },
+        () => {},
+      );
+    }, QUICK_DEBOUNCE_MS);
     const timer = window.setTimeout(() => {
+      if (final) return;
       rpc.call("search", { query: q }).then(
         (res) => {
           if (latest.current !== q || res.error === "superseded") return;
+          final = true;
           setSource(res.source);
           if (res.error) {
-            setHits([]);
+            // Keep the word matches on screen.
             setStatus({ kind: "error", message: res.error });
             return;
           }
@@ -197,7 +220,10 @@ function CodexSection({ input, query }: { input: HTMLInputElement; query: string
         },
       );
     }, DEBOUNCE_MS);
-    return () => window.clearTimeout(timer);
+    return () => {
+      window.clearTimeout(quickTimer);
+      window.clearTimeout(timer);
+    };
   }, [query, rpc]);
 
   const open = useCallback(
@@ -230,9 +256,11 @@ function CodexSection({ input, query }: { input: HTMLInputElement; query: string
   const note =
     status.kind === "loading"
       ? "searching…"
-      : status.kind === "error"
-        ? status.message
-        : `${(status.ms / 1000).toFixed(1)} s${status.cached ? " · cached" : ""}`;
+      : status.kind === "refining"
+        ? "refining…"
+        : status.kind === "error"
+          ? status.message
+          : `${(status.ms / 1000).toFixed(1)} s${status.cached ? " · cached" : ""}`;
 
   return (
     <div className="border-b border-border/60 p-1">
@@ -243,7 +271,7 @@ function CodexSection({ input, query }: { input: HTMLInputElement; query: string
           className={cn("ml-auto truncate", status.kind === "error" && "text-destructive")}
           title={status.kind === "error" ? status.message : undefined}
         >
-          {status.kind === "loading" ? (
+          {status.kind === "loading" || status.kind === "refining" ? (
             <Icon name="LoaderCircle" className="mr-1 inline-block size-3 animate-spin align-[-2px]" aria-hidden />
           ) : null}
           {note}
