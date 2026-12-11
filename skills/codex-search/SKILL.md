@@ -8,8 +8,10 @@ description: Find a past bb thread by meaning with `bb codex-search search <quer
 `bb codex-search search <query> [--json]` asks a fast model (Codex or OpenCode
 Go, whichever the plugin settings pick) which threads match the query. It
 reads every thread's title, the first words of its first prompt, project and
-last activity, so it finds a thread from a vague description. Results are
-freshest first, at most 6, each with its thread id.
+start date, plus snippets of the messages where bb's word search finds the
+query's words, so it finds a thread from a vague description even when the
+title names something else. Results are best match first, at most 6, each
+with its thread id.
 
 Use it before `bb thread search` when the words in the query may not be in
 the title. Open a result with `bb thread open <id>`, or reference it as

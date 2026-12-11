@@ -89,11 +89,51 @@ interface Catalog {
 
 const INSTRUCTIONS = [
   "You are the search box of an agent IDE. Find the user's chat threads.",
-  "The first message is a catalog, one thread per line: n|title|first words of the first prompt|project|last active date|archived (only when archived).",
-  "The next message is what the user typed. It may be vague, partial, misspelled, mixed Russian and English, or describe the topic in other words than the title. It may also be typed in the wrong keyboard layout, so the same keys in the other layout are given too; use whichever reading makes sense.",
-  "Match by meaning, not only by shared words. Always return the closest threads, including partial matches on the main topic; return nothing only when no thread is related at all. When several fit equally, prefer the more recently active one.",
-  "Reply with only the thread numbers, best first, comma-separated.",
+  "The first message is a catalog, one thread per line: n|title|first words of the first prompt|project|date started|archived (only when archived). Titles are short and often name a different part of the work than the one the user remembers.",
+  "The next message is what the user typed. It may be vague, partial, misspelled, glued together, mixed Russian and English, or describe the topic in other words than the title. It may also be typed in the wrong keyboard layout, so the same keys in the other layout are given too; use whichever reading makes sense.",
+  "Under the query comes a word search of the threads' message text: which query words (cut to their stem, or split into pieces when glued) were found, and the threads where they occur with a snippet. A thread where several query words meet, or whose snippet is about the query's topic, is strong evidence even when its title says nothing. A single common word in a snippet about something else is a chance hit.",
+  "Match by meaning. Return the threads that fit the query's main topic, best first; partial matches on the main topic are fine, unrelated threads are not, so never pad the list. When several fit equally, prefer the more recently active one.",
+  "Reply with only the thread numbers, best first, comma-separated, or the word none when no thread fits.",
 ].join("\n");
+
+const SEARCH_LIMIT_PER_GROUP = 50;
+const MAX_WORDS = 8;
+const MAX_PIECES = 12;
+const MAX_CANDIDATES = 25;
+const SNIPPET_CHARS = 160;
+
+const STOP_WORDS = new Set([
+  "the", "and", "for", "with", "about", "from", "that", "this", "where", "what", "thread", "chat",
+  "про", "что", "как", "где", "это", "там", "тот", "эту", "этот", "мы", "был", "была", "были", "тред", "треда", "чат", "который", "которая",
+]);
+
+/** A word cut to its stem, so bb's word-prefix search also finds its other endings. */
+export function stem(word: string): string {
+  if (/[а-яё]/.test(word)) {
+    const cut = word.replace(/[аеёиоуыэюяйь]{1,2}$/, "");
+    return cut.length >= 3 ? cut : word;
+  }
+  if (word.length >= 5 && /[^s]s$/.test(word)) return word.slice(0, -1);
+  return word;
+}
+
+/** The query's words worth a text search: letters or digits, 3+ long, no stop words, stemmed, unique. */
+export function queryWords(text: string): string[] {
+  const out: string[] = [];
+  for (const raw of text.toLowerCase().split(/[^\p{L}\p{N}]+/u)) {
+    if (raw.length < 3 || STOP_WORDS.has(raw)) continue;
+    const word = stem(raw);
+    if (!out.includes(word)) out.push(word);
+  }
+  return out;
+}
+
+/** Ways to read a glued word as two words ("agentisland" -> agent + island); both pieces 4+ long. */
+export function splits(word: string): [string, string][] {
+  const out: [string, string][] = [];
+  for (let i = 4; i <= word.length - 4; i++) out.push([word.slice(0, i), word.slice(i)]);
+  return out;
+}
 
 // The same physical keys on a US QWERTY and a Russian ЙЦУКЕН keyboard.
 const LATIN_KEYS = "qwertyuiop[]asdfghjkl;'zxcvbnm,.`";
@@ -267,8 +307,10 @@ export default async function plugin(bb: BbPluginApi) {
       const project = projectNames.get(t.projectId) || null;
       rows.push({ id: t.id, title: shownTitle, project, archived: t.archivedAt != null, updatedAt: t.updatedAt });
       const snippet = firstPrompt && !shownTitle.includes(firstPrompt.slice(0, 20)) ? firstPrompt : "";
+      // The start date, not the last activity: it never changes, so the
+      // catalog prefix stays byte-stable and the provider's cache keeps hitting.
       lines.push(
-        [rows.length, shownTitle, snippet, project ?? "", day(t.updatedAt)].join("|") + (t.archivedAt != null ? "|archived" : ""),
+        [rows.length, shownTitle, snippet, project ?? "", day(t.createdAt)].join("|") + (t.archivedAt != null ? "|archived" : ""),
       );
     }
     return { rows, text: `Catalog (${rows.length} threads):\n${lines.join("\n")}`, builtAt: Date.now() };
@@ -339,13 +381,110 @@ export default async function plugin(bb: BbPluginApi) {
 
   // ---- model call -------------------------------------------------------
 
-  function queryMessage(query: string): string {
+  // ---- word search of the message text (bb's own index) ----------------
+
+  type SearchResponse = Awaited<ReturnType<typeof bb.sdk.threads.search>>;
+  interface WordHits {
+    total: number;
+    threads: Map<string, string>; // thread id -> first matched snippet
+  }
+  interface TextEvidence {
+    summary: string;
+    lines: string[];
+  }
+
+  async function wordHits(word: string, signal: AbortSignal): Promise<WordHits> {
+    let res: SearchResponse;
+    try {
+      res = await bb.sdk.threads.search({ query: word, limitPerGroup: String(SEARCH_LIMIT_PER_GROUP), signal });
+    } catch (err) {
+      if (signal.aborted) throw err;
+      bb.log.warn(`text search for "${word}" failed: ${String(err)}`);
+      return { total: 0, threads: new Map() };
+    }
+    const threads = new Map<string, string>();
+    for (const group of [res.active, res.archived]) {
+      for (const r of group.results) {
+        const text = r.matches.find((m) => m.sourceKind !== "title" && m.sourceKind !== "title_fallback")?.text ?? r.matches[0]?.text ?? "";
+        threads.set(r.thread.id, clean(text, SNIPPET_CHARS));
+      }
+    }
+    return { total: res.active.total + res.archived.total, threads };
+  }
+
+  /** Searches the message text for the query's words, their stems and, for glued words, their pieces. */
+  async function textEvidence(cat: Catalog, query: string, signal: AbortSignal): Promise<TextEvidence | null> {
+    const own = queryWords(query).slice(0, MAX_WORDS);
     const swapped = otherLayout(query);
-    return [
-      `Query: ${query}`,
-      ...(swapped ? [`Same keys in the other keyboard layout: ${swapped}`] : []),
-      `At most ${maxResults} numbers.`,
-    ].join("\n");
+    const words = [...own];
+    for (const w of swapped ? queryWords(swapped) : []) if (!words.includes(w) && words.length < MAX_WORDS + 4) words.push(w);
+    if (words.length === 0) return null;
+
+    const hits = new Map<string, WordHits>();
+    await Promise.all(words.map(async (w) => hits.set(w, await wordHits(w, signal))));
+
+    // A long word of the query found nowhere, or only in a thread or two (such
+    // as the one where the user asked about it), may be two words glued
+    // together: keep a split only when both pieces are found.
+    const glued = own.filter((w) => w.length >= 8 && hits.get(w)!.total <= 2);
+    const pieceSplits = glued.map((w) => ({ word: w, splits: splits(w) }));
+    const pieces = [...new Set(pieceSplits.flatMap((g) => g.splits.flat()))].filter((p) => !hits.has(p)).slice(0, MAX_PIECES);
+    await Promise.all(pieces.map(async (p) => hits.set(p, await wordHits(p, signal))));
+    const gluedReadings: string[] = [];
+    const terms = words.filter((w) => hits.get(w)!.total > 0);
+    for (const g of pieceSplits) {
+      const good = g.splits.filter(([a, b]) => (hits.get(a)?.total ?? 0) > 0 && (hits.get(b)?.total ?? 0) > 0);
+      for (const [a, b] of good) {
+        gluedReadings.push(`${g.word} = ${a} + ${b}`);
+        for (const p of [a, b]) if (!terms.includes(p)) terms.push(p);
+      }
+    }
+
+    // Rarer words weigh more; a thread scores the sum of the words it holds.
+    const weight = new Map(terms.map((t) => [t, Math.log(1 + cat.rows.length / (1 + hits.get(t)!.total))]));
+    const scored = new Map<string, { score: number; words: string[] }>();
+    for (const t of terms) {
+      for (const id of hits.get(t)!.threads.keys()) {
+        const s = scored.get(id) ?? { score: 0, words: [] };
+        s.score += weight.get(t)!;
+        s.words.push(t);
+        scored.set(id, s);
+      }
+    }
+    const indexOf = new Map(cat.rows.map((r, i) => [r.id, i]));
+    const ranked = [...scored.entries()]
+      .filter(([id]) => indexOf.has(id))
+      .sort(([a, x], [b, y]) => y.score - x.score || cat.rows[indexOf.get(b)!]!.updatedAt - cat.rows[indexOf.get(a)!]!.updatedAt)
+      .slice(0, MAX_CANDIDATES);
+
+    const lines = ranked.map(([id, s]) => {
+      const row = cat.rows[indexOf.get(id)!]!;
+      // Snippets of the two rarest words the thread holds.
+      const best = [...s.words].sort((a, b) => weight.get(b)! - weight.get(a)!).slice(0, 2);
+      const snippets = [...new Set(best.map((w) => hits.get(w)!.threads.get(id) ?? "").filter(Boolean))];
+      return [indexOf.get(id)! + 1, s.words.join(", "), day(row.updatedAt), snippets.join(" / ")].join("|");
+    });
+    const counts = [...words, ...pieces.filter((p) => terms.includes(p))].map((w) => {
+      const total = hits.get(w)!.total;
+      return `${w}: ${total === 0 ? "not found" : `${total}${total >= 100 ? "+" : ""} threads`}`;
+    });
+    const summary = [counts.join("; "), ...(gluedReadings.length ? [`Glued words read as: ${gluedReadings.join("; ")}`] : [])].join("\n");
+    return { summary, lines };
+  }
+
+  function queryMessage(query: string, evidence: TextEvidence | null): string {
+    const swapped = otherLayout(query);
+    const parts = [`Query: ${query}`, ...(swapped ? [`Same keys in the other keyboard layout: ${swapped}`] : [])];
+    if (evidence) {
+      parts.push("", "Word search of the message text (bb matches the beginning of words):", evidence.summary);
+      parts.push(
+        ...(evidence.lines.length
+          ? ["Threads holding those words, most and rarest words first (n|words found|last active|snippet):", ...evidence.lines]
+          : ["No thread holds any of these words."]),
+      );
+    }
+    parts.push("", `At most ${maxResults} numbers, or none.`);
+    return parts.join("\n");
   }
 
   function parseNumbers(out: string, cat: Catalog): number[] {
@@ -368,7 +507,7 @@ export default async function plugin(bb: BbPluginApi) {
     throw new Error("No OpenCode API key: add one in the plugin settings");
   }
 
-  async function askOpencode(cat: Catalog, query: string, signal: AbortSignal): Promise<number[]> {
+  async function askOpencode(cat: Catalog, prompt: string, signal: AbortSignal): Promise<number[]> {
     const res = await fetch(OPENCODE_GO_CHAT_URL, {
       method: "POST",
       signal: AbortSignal.any([signal, AbortSignal.timeout(MODEL_TIMEOUT_MS)]),
@@ -384,7 +523,7 @@ export default async function plugin(bb: BbPluginApi) {
         messages: [
           { role: "system", content: INSTRUCTIONS },
           { role: "user", content: cat.text },
-          { role: "user", content: queryMessage(query) },
+          { role: "user", content: prompt },
         ],
         max_tokens: 120,
         stream: false,
@@ -399,7 +538,7 @@ export default async function plugin(bb: BbPluginApi) {
     return parseNumbers(data.choices?.[0]?.message?.content ?? "", cat);
   }
 
-  async function askCodex(cat: Catalog, query: string, signal: AbortSignal): Promise<number[]> {
+  async function askCodex(cat: Catalog, prompt: string, signal: AbortSignal): Promise<number[]> {
     const accounts = await codexAccounts();
     if (accounts.length === 0) throw new Error("No enabled Codex account in the Account Pooler");
     let lastErr: unknown = null;
@@ -427,7 +566,7 @@ export default async function plugin(bb: BbPluginApi) {
           instructions: INSTRUCTIONS,
           input: [
             { role: "user", content: [{ type: "input_text", text: cat.text }] },
-            { role: "user", content: [{ type: "input_text", text: queryMessage(query) }] },
+            { role: "user", content: [{ type: "input_text", text: prompt }] },
           ],
           reasoning: { effort: codexEffort },
           stream: true,
@@ -449,15 +588,13 @@ export default async function plugin(bb: BbPluginApi) {
   const resultCache = new Map<string, { ids: string[]; at: number }>();
   let inFlight: AbortController | null = null;
 
-  /** The model picks which threads match; they are shown freshest first. */
+  /** The model picks which threads match and ranks them; its order is kept. */
   function hydrate(cat: Catalog, ids: string[]): Hit[] {
     const byId = new Map(cat.rows.map((r) => [r.id, r]));
-    return ids
-      .flatMap((id) => {
-        const r = byId.get(id);
-        return r ? [{ id: r.id, title: r.title, project: r.project, archived: r.archived, updatedAt: r.updatedAt }] : [];
-      })
-      .sort((a, b) => b.updatedAt - a.updatedAt);
+    return ids.flatMap((id) => {
+      const r = byId.get(id);
+      return r ? [{ id: r.id, title: r.title, project: r.project, archived: r.archived, updatedAt: r.updatedAt }] : [];
+    });
   }
 
   async function search(rawQuery: string): Promise<SearchOutput> {
@@ -476,10 +613,11 @@ export default async function plugin(bb: BbPluginApi) {
     const controller = new AbortController();
     inFlight = controller;
     try {
+      const prompt = queryMessage(query, await textEvidence(cat, query, controller.signal));
       const numbers =
         provider === "codex"
-          ? await askCodex(cat, query, controller.signal)
-          : await askOpencode(cat, query, controller.signal);
+          ? await askCodex(cat, prompt, controller.signal)
+          : await askOpencode(cat, prompt, controller.signal);
       const ids = numbers.slice(0, maxResults).map((n) => cat.rows[n - 1]!.id);
       resultCache.set(key, { ids, at: Date.now() });
       if (resultCache.size > RESULT_CACHE_MAX) resultCache.delete(resultCache.keys().next().value!);
